@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — CTlogger{% endblock %}
+{% block content %}
+<section class="hero">
+  <h1>Certificate Transparency Monitor</h1>
+  <p class="muted">Tracking configured TLDs: {{ tlds | join(', ') }}</p>
+</section>
+
+<section class="stats-grid">
+  <article class="stat-card">
+    <span class="stat-label">Total domains</span>
+    <strong class="stat-value">{{ stats.total }}</strong>
+  </article>
+  <article class="stat-card">
+    <span class="stat-label">New today</span>
+    <strong class="stat-value">{{ stats.today }}</strong>
+  </article>
+  {% for tld, count in stats.by_tld.items() %}
+  <article class="stat-card">
+    <span class="stat-label">.{{ tld }}</span>
+    <strong class="stat-value">{{ count }}</strong>
+  </article>
+  {% endfor %}
+</section>
+
+<section class="panel">
+  <div class="panel-header">
+    <h2>Live feed</h2>
+    <span id="live-status" class="badge badge-live">Connecting</span>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Domain</th>
+          <th>TLD</th>
+          <th>First seen</th>
+          <th>Issuer</th>
+        </tr>
+      </thead>
+      <tbody id="live-feed">
+        <tr><td colspan="4" class="muted">Waiting for new certificates...</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-header">
+    <h2>Backfill progress</h2>
+  </div>
+  {% if progress %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>TLD</th>
+          <th>Chunk start</th>
+          <th>Chunk end</th>
+          <th>Status</th>
+          <th>Rows</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in progress %}
+        <tr>
+          <td>.{{ row.tld }}</td>
+          <td>{{ row.chunk_start[:10] }}</td>
+          <td>{{ row.chunk_end[:10] }}</td>
+          <td><span class="badge badge-{{ row.status }}">{{ row.status }}</span></td>
+          <td>{{ row.rows_processed }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">No backfill runs recorded yet. Run <code>python ctlogger.py backfill</code>.</p>
+  {% endif %}
+</section>
+{% endblock %}
+{% block scripts %}
+<script src="/static/dashboard.js"></script>
+{% endblock %}

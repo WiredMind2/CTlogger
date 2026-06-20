@@ -1,0 +1,38 @@
+{
+  "tlds": ["ai"],
+  "lookback_days": 180,
+  "database": "data/domains.db",
+  "crtsh": {
+    "source": "postgresql",
+    "postgresql": {
+      "host": "crt.sh",
+      "port": 5432,
+      "database": "certwatch",
+      "user": "guest",
+      "chunk_days": 7,
+      "max_retries": 5,
+      "retry_delay_seconds": 30,
+      "connect_timeout_seconds": 30,
+      "statement_timeout_seconds": 600
+    },
+    "http": {
+      "base_url": "https://crt.sh",
+      "rate_limit_seconds": 3,
+      "max_retries": 5,
+      "timeout_seconds": 120
+    }
+  },
+  "certstream": {
+    "log_new_domains": true,
+    "reconnect_delay_seconds": 5
+  },
+  "web": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "start_monitor": true
+  },
+  "filters": {
+    "exclude_wildcards": false,
+    "exclude_expired": true
+  }
+}
