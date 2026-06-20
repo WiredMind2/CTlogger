@@ -75,3 +75,21 @@ def test_live_sse_content_type(web_client):
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("text/event-stream")
         next(response.iter_lines(), None)
+
+
+def test_api_backfill_status(web_client):
+    client, store = web_client
+    store.mark_ct_log_started(
+        log_id="log-1",
+        log_url="https://example.test/log/",
+        log_description="Test Log",
+        lowest_index=100,
+        tree_size=1000,
+        entries_processed=50,
+    )
+    response = client.get("/api/backfill/status")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["active"] is True
+    assert len(data["ctlogs"]) == 1
+    assert data["stats"]["total"] == 1

@@ -1,14 +1,23 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING
 
 from tqdm import tqdm
 
 from ctlogger.config import Settings
 from ctlogger.crtsh.http_client import CrtShHttpClient
 from ctlogger.crtsh.pg_client import CrtShPgClient
+from ctlogger.ctlogs.backfill import run_ctlogs_backfill
+from ctlogger.dns.filter import ParkingFilter
+from ctlogger.dns.ingest import upsert_domain_if_allowed
 from ctlogger.domains import parse_name_value
 from ctlogger.storage.db import DomainStore
+
+if TYPE_CHECKING:
+    from ctlogger.web.event_bus import DashboardEventBus
+else:
+    DashboardEventBus = object  # noqa: N806
 
 
 def iter_date_chunks(
@@ -40,21 +49,43 @@ def run_backfill(
     *,
     source: str | None = None,
     limit: int | None = None,
+    event_bus: DashboardEventBus | None = None,
 ) -> dict[str, int]:
     source_name = source or settings.crtsh.source
-    totals = {"rows": 0, "domains": 0, "skipped_chunks": 0, "failed_chunks": 0}
+    totals = {
+        "rows": 0,
+        "domains": 0,
+        "skipped_chunks": 0,
+        "failed_chunks": 0,
+        "skipped_logs": 0,
+        "failed_logs": 0,
+        "skipped_parked": 0,
+    }
 
-    if limit is not None:
-        print(f"Smoke test mode: fetching at most {limit} certificate rows.")
+    parking_filter: ParkingFilter | None = None
+    if settings.dns_filter.enabled or settings.dns_filter.enabled_on_backfill:
+        parking_filter = ParkingFilter(settings, store)
 
-    if source_name == "http":
-        print(
-            "WARNING: HTTP backfill may return truncated results for large TLDs. "
-            "Use postgresql source for complete coverage."
-        )
-        return _run_http_backfill(settings, store, totals, limit=limit)
+    try:
+        if limit is not None:
+            print(f"Smoke test mode: fetching at most {limit} certificate rows.")
 
-    return _run_pg_backfill(settings, store, totals, limit=limit)
+        if source_name == "ctlogs":
+            return run_ctlogs_backfill(
+                settings, store, limit=limit, event_bus=event_bus, parking_filter=parking_filter
+            )
+
+        if source_name == "http":
+            print(
+                "WARNING: HTTP backfill may return truncated results for large TLDs. "
+                "Use postgresql source for complete coverage."
+            )
+            return _run_http_backfill(settings, store, totals, limit=limit, parking_filter=parking_filter)
+
+        return _run_pg_backfill(settings, store, totals, limit=limit, parking_filter=parking_filter)
+    finally:
+        if parking_filter is not None:
+            parking_filter.close()
 
 
 def _process_rows(
@@ -62,6 +93,8 @@ def _process_rows(
     store: DomainStore,
     totals: dict[str, int],
     rows: list,
+    *,
+    parking_filter: ParkingFilter | None = None,
 ) -> None:
     for row in rows:
         totals["rows"] += 1
@@ -69,18 +102,19 @@ def _process_rows(
             row.name_value,
             tlds=settings.tlds,
             exclude_wildcards=settings.filters.exclude_wildcards,
+            exclude_suffixes=settings.filters.exclude_suffixes,
         )
         for domain in parsed:
-            result = store.upsert_domain(
-                domain=domain.domain,
-                tld=domain.tld,
+            upsert_domain_if_allowed(
+                store,
+                parking_filter,
+                domain,
                 first_seen=row.first_seen,
                 source="crtsh",
                 issuer_ca=row.issuer_name,
-                is_wildcard=domain.is_wildcard,
+                totals=totals,
+                for_backfill=True,
             )
-            if result.is_new:
-                totals["domains"] += 1
 
 
 def _run_pg_backfill(
@@ -89,6 +123,7 @@ def _run_pg_backfill(
     totals: dict[str, int],
     *,
     limit: int | None = None,
+    parking_filter: ParkingFilter | None = None,
 ) -> dict[str, int]:
     pg = CrtShPgClient(settings.crtsh.postgresql)
 
@@ -103,7 +138,7 @@ def _run_pg_backfill(
                 print("  python scripts/seed_sample.py")
                 totals["failed_chunks"] += 1
                 return totals
-            _process_rows(settings, store, totals, rows)
+            _process_rows(settings, store, totals, rows, parking_filter=parking_filter)
             if totals["rows"] >= limit:
                 break
         return totals
@@ -141,18 +176,19 @@ def _run_pg_backfill(
                         row.name_value,
                         tlds=settings.tlds,
                         exclude_wildcards=settings.filters.exclude_wildcards,
+                        exclude_suffixes=settings.filters.exclude_suffixes,
                     )
                     for domain in parsed:
-                        result = store.upsert_domain(
-                            domain=domain.domain,
-                            tld=domain.tld,
+                        upsert_domain_if_allowed(
+                            store,
+                            parking_filter,
+                            domain,
                             first_seen=row.first_seen,
                             source="crtsh",
                             issuer_ca=row.issuer_name,
-                            is_wildcard=domain.is_wildcard,
+                            totals=totals,
+                            for_backfill=True,
                         )
-                        if result.is_new:
-                            totals["domains"] += 1
                 store.mark_chunk_completed(
                     tld=tld,
                     chunk_start=start_iso,
@@ -178,6 +214,7 @@ def _run_http_backfill(
     totals: dict[str, int],
     *,
     limit: int | None = None,
+    parking_filter: ParkingFilter | None = None,
 ) -> dict[str, int]:
     client = CrtShHttpClient(settings.crtsh.http)
     since = datetime.now(timezone.utc) - timedelta(days=settings.lookback_days)
@@ -192,18 +229,19 @@ def _run_http_backfill(
                 row.name_value,
                 tlds=settings.tlds,
                 exclude_wildcards=settings.filters.exclude_wildcards,
+                exclude_suffixes=settings.filters.exclude_suffixes,
             )
             for domain in parsed:
-                result = store.upsert_domain(
-                    domain=domain.domain,
-                    tld=domain.tld,
+                upsert_domain_if_allowed(
+                    store,
+                    parking_filter,
+                    domain,
                     first_seen=row.entry_timestamp,
                     source="crtsh",
                     issuer_ca=row.issuer_name,
-                    is_wildcard=domain.is_wildcard,
+                    totals=totals,
+                    for_backfill=True,
                 )
-                if result.is_new:
-                    totals["domains"] += 1
             if limit is not None and totals["rows"] >= limit:
                 return totals
 

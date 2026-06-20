@@ -1,4 +1,6 @@
+from ctlogger.config import DEFAULT_EXCLUDE_SUFFIXES
 from ctlogger.domains import (
+    is_excluded_suffix,
     match_tld,
     normalize_hostname,
     parse_cert_domains,
@@ -44,3 +46,27 @@ def test_parse_timestamp_accepts_iso_z():
     ts = parse_timestamp("2026-01-15T12:00:00Z")
     assert ts is not None
     assert ts.year == 2026
+
+
+def test_is_excluded_suffix_blocks_infra():
+    suffixes = DEFAULT_EXCLUDE_SUFFIXES
+    assert is_excluded_suffix("foo.memorydb.eu-west-1.amazonaws.com", suffixes)
+    assert is_excluded_suffix("uuid.vpn.azure.com", suffixes)
+    assert is_excluded_suffix("hash.amdv.dyingbirds.com", suffixes)
+
+
+def test_is_excluded_suffix_allows_personal_hosting():
+    suffixes = DEFAULT_EXCLUDE_SUFFIXES
+    assert not is_excluded_suffix("my-portfolio.netlify.app", suffixes)
+    assert not is_excluded_suffix("my-app.vercel.app", suffixes)
+    assert not is_excluded_suffix("my-api.herokuapp.com", suffixes)
+
+
+def test_parse_cert_domains_applies_exclude_suffixes():
+    suffixes = ["amazonaws.com"]
+    rows = parse_cert_domains(
+        ["startup.ai", "cache.foo.amazonaws.com"],
+        tlds=["ai", "com"],
+        exclude_suffixes=suffixes,
+    )
+    assert [row.domain for row in rows] == ["startup.ai"]

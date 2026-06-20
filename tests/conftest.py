@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from ctlogger.config import Settings, load_settings
+from ctlogger.config import DnsFilterSettings, Settings, load_settings
 from ctlogger.storage.db import DomainStore
 
 
@@ -14,6 +14,7 @@ def sample_settings(tmp_path: Path) -> Settings:
         tlds=["ai", "io"],
         lookback_days=30,
         database=str(tmp_path / "test.db"),
+        dns_filter=DnsFilterSettings(enabled=False),
     )
 
 

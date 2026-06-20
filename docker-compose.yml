@@ -1,0 +1,35 @@
+services:
+  ctlogger:
+    build: .
+    ports:
+      - "${CTLOGGER_PORT:-8080}:8080"
+    volumes:
+      - ctlogger-data:/app/data
+      # Uncomment to use a host config instead of the baked-in sample:
+      # - ./config.json:/app/config.json:ro
+    restart: unless-stopped
+
+  backfill:
+    profiles: [tools]
+    build: .
+    volumes:
+      - ctlogger-data:/app/data
+    command:
+      - python
+      - ctlogger.py
+      - backfill
+      - --source
+      - ctlogs
+
+  monitor:
+    profiles: [tools]
+    build: .
+    volumes:
+      - ctlogger-data:/app/data
+    command:
+      - python
+      - ctlogger.py
+      - monitor
+
+volumes:
+  ctlogger-data:

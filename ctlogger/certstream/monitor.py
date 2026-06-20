@@ -1,69 +1,21 @@
 from __future__ import annotations
 
-import asyncio
-import queue
 import threading
 import time
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable
 
-from ctlogger.config import CertStreamSettings, Settings
+from ctlogger.config import Settings
+from ctlogger.dns.filter import ParkingFilter
+from ctlogger.dns.ingest import upsert_domain_if_allowed
 from ctlogger.domains import parse_cert_domains
 from ctlogger.storage.db import DomainStore
+from ctlogger.web.event_bus import DashboardEventBus, LiveDomainEvent
 
+CERTSTREAM_URL = "wss://certstream.calidog.io"
 
-@dataclass
-class LiveDomainEvent:
-    domain: str
-    tld: str
-    first_seen: str
-    source: str
-    issuer_ca: str | None
-    is_wildcard: bool
-
-
-class LiveEventBus:
-    """Thread-safe bridge between CertStream callback and asyncio SSE consumers."""
-
-    def __init__(self, maxsize: int = 1000) -> None:
-        self._queue: queue.Queue[LiveDomainEvent | None] = queue.Queue(maxsize=maxsize)
-        self._async_queues: list[asyncio.Queue[LiveDomainEvent | None]] = []
-        self._lock = threading.Lock()
-
-    def publish(self, event: LiveDomainEvent) -> None:
-        try:
-            self._queue.put_nowait(event)
-        except queue.Full:
-            pass
-        with self._lock:
-            subscribers = list(self._async_queues)
-        for async_queue in subscribers:
-            try:
-                async_queue.put_nowait(event)
-            except asyncio.QueueFull:
-                pass
-
-    def subscribe(self) -> asyncio.Queue[LiveDomainEvent | None]:
-        async_queue: asyncio.Queue[LiveDomainEvent | None] = asyncio.Queue(maxsize=1000)
-        with self._lock:
-            self._async_queues.append(async_queue)
-        return async_queue
-
-    def unsubscribe(self, async_queue: asyncio.Queue[LiveDomainEvent | None]) -> None:
-        with self._lock:
-            if async_queue in self._async_queues:
-                self._async_queues.remove(async_queue)
-
-    def close(self) -> None:
-        with self._lock:
-            subscribers = list(self._async_queues)
-        for async_queue in subscribers:
-            try:
-                async_queue.put_nowait(None)
-            except asyncio.QueueFull:
-                pass
-
+# Backward-compatible re-exports
+LiveEventBus = DashboardEventBus
 
 class CertStreamMonitor:
     def __init__(
@@ -71,7 +23,7 @@ class CertStreamMonitor:
         settings: Settings,
         store: DomainStore,
         *,
-        event_bus: LiveEventBus | None = None,
+        event_bus: DashboardEventBus | None = None,
         listen_fn: Callable | None = None,
     ) -> None:
         self.settings = settings
@@ -80,6 +32,9 @@ class CertStreamMonitor:
         self._listen_fn = listen_fn
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._parking_filter: ParkingFilter | None = None
+        if settings.dns_filter.enabled:
+            self._parking_filter = ParkingFilter(settings, store)
 
     def _handle_message(self, message: dict, _context: dict | None = None) -> None:
         if message.get("message_type") != "certificate_update":
@@ -94,25 +49,30 @@ class CertStreamMonitor:
             all_domains,
             tlds=self.settings.tlds,
             exclude_wildcards=self.settings.filters.exclude_wildcards,
+            exclude_suffixes=self.settings.filters.exclude_suffixes,
         )
         if not parsed:
             return
 
         now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
         for domain in parsed:
-            result = self.store.upsert_domain(
-                domain=domain.domain,
-                tld=domain.tld,
+            result = upsert_domain_if_allowed(
+                self.store,
+                self._parking_filter,
+                domain,
                 first_seen=now,
                 source="certstream",
                 issuer_ca=issuer_ca,
-                is_wildcard=domain.is_wildcard,
+                totals={"domains": 0, "skipped_parked": 0},
+                for_backfill=False,
             )
-            if result.is_new and self.settings.certstream.log_new_domains:
+            if result is None or not result.is_new:
+                continue
+            if self.settings.certstream.log_new_domains:
                 print(f"[certstream] new .{domain.tld}: {domain.domain}")
 
-            if self.event_bus is not None and result.is_new:
-                self.event_bus.publish(
+            if self.event_bus is not None:
+                self.event_bus.publish_domain(
                     LiveDomainEvent(
                         domain=domain.domain,
                         tld=domain.tld,
@@ -122,10 +82,11 @@ class CertStreamMonitor:
                         is_wildcard=domain.is_wildcard,
                     )
                 )
+                self.event_bus.publish_stats(self.store.get_stats())
 
     def _run(self) -> None:
         if self._listen_fn is not None:
-            self._listen_fn(self._handle_message, url=None, skip_heartbeat=True)
+            self._listen_fn(self._handle_message, url=CERTSTREAM_URL)
             return
 
         import certstream
@@ -134,8 +95,7 @@ class CertStreamMonitor:
             try:
                 certstream.listen_for_events(
                     self._handle_message,
-                    url=None,
-                    skip_heartbeat=True,
+                    url=CERTSTREAM_URL,
                 )
             except Exception as exc:
                 if self._stop.is_set():
@@ -152,6 +112,8 @@ class CertStreamMonitor:
 
     def stop(self) -> None:
         self._stop.set()
+        if self._parking_filter is not None:
+            self._parking_filter.close()
 
     def run_foreground(self) -> None:
         print("Starting CertStream monitor (Ctrl+C to stop)...")

@@ -84,3 +84,32 @@ def test_export_csv_contains_header(store: DomainStore):
     csv_data = store.export_csv()
     assert "domain,tld,first_seen" in csv_data.splitlines()[0]
     assert "export.ai" in csv_data
+
+
+def test_purge_excluded_suffixes(store: DomainStore):
+    store.upsert_domain(
+        domain="good.ai",
+        tld="ai",
+        first_seen=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        source="ctlogs",
+    )
+    store.upsert_domain(
+        domain="cache.foo.amazonaws.com",
+        tld="com",
+        first_seen=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        source="ctlogs",
+    )
+    store.upsert_domain(
+        domain="my-site.netlify.app",
+        tld="app",
+        first_seen=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        source="ctlogs",
+    )
+
+    preview = store.purge_excluded_suffixes(["amazonaws.com"], dry_run=True)
+    assert preview["deleted"] == 1
+    assert store.get_stats()["total"] == 3
+
+    result = store.purge_excluded_suffixes(["amazonaws.com"])
+    assert result["deleted"] == 1
+    assert store.get_stats()["total"] == 2

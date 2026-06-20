@@ -1,5 +1,5 @@
 {
-  "tlds": ["ai"],
+  "tlds": ["ai", "com", "fr", "io", "re"],
   "lookback_days": 180,
   "database": "data/domains.db",
   "crtsh": {
@@ -22,6 +22,15 @@
       "timeout_seconds": 120
     }
   },
+  "ctlogs": {
+    "log_list_url": "https://www.gstatic.com/ct/log_list/v3/log_list.json",
+    "log_ids": null,
+    "batch_size": 32,
+    "rate_limit_seconds": 1.0,
+    "max_retries": 5,
+    "timeout_seconds": 30,
+    "include_readonly_logs": false
+  },
   "certstream": {
     "log_new_domains": true,
     "reconnect_delay_seconds": 5
@@ -33,6 +42,56 @@
   },
   "filters": {
     "exclude_wildcards": false,
-    "exclude_expired": true
+    "exclude_expired": true,
+    "exclude_suffixes": [
+      "amazonaws.com",
+      "amplifyapp.com",
+      "cloudfront.net",
+      "dyingbirds.com",
+      "azure.com",
+      "windows.net",
+      "blob.core.windows.net",
+      "googleapis.com",
+      "sslip.io",
+      "nip.io",
+      "xip.io"
+    ]
+  },
+  "dns_filter": {
+    "enabled": true,
+    "enabled_on_backfill": false,
+    "timeout_seconds": 3.0,
+    "concurrency": 10,
+    "rate_limit_seconds": 0.1,
+    "resolvers": ["system"],
+    "resolver_strategy": "round_robin",
+    "live_cache_seconds": 300,
+    "recheck_parked_after_seconds": 3600,
+    "ingest_unknown": true,
+    "parking_a_records": [
+      "34.102.136.180",
+      "34.98.99.30",
+      "184.168.131.241",
+      "3.33.130.190",
+      "15.197.148.33",
+      "15.197.204.56",
+      "3.33.243.145",
+      "15.197.240.20",
+      "76.223.67.189",
+      "13.248.213.45",
+      "76.223.105.230",
+      "13.248.243.5",
+      "76.223.54.146",
+      "13.248.169.48"
+    ],
+    "parking_ns_suffixes": [
+      "afternic.com",
+      "cashparking.com",
+      "sedoparking.com",
+      "bodis.com"
+    ],
+    "parking_cname_suffixes": [
+      "parked.godaddy.com"
+    ]
   }
 }

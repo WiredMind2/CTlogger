@@ -9,11 +9,14 @@ from pathlib import Path
 
 import uvicorn
 
-from ctlogger.certstream.monitor import CertStreamMonitor, LiveEventBus
+from ctlogger.certstream.monitor import CertStreamMonitor
 from ctlogger.config import load_settings
 from ctlogger.crtsh.backfill import run_backfill
+from ctlogger.dns.purge import purge_parked_domains
 from ctlogger.storage.db import DomainStore
 from ctlogger.web.app import create_app
+from ctlogger.web.backfill_runner import BackfillRunner
+from ctlogger.web.event_bus import DashboardEventBus
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -34,10 +37,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    backfill = subparsers.add_parser("backfill", help="Backfill domains from crt.sh")
+    backfill = subparsers.add_parser("backfill", help="Backfill domains from crt.sh or CT logs")
     backfill.add_argument(
         "--source",
-        choices=["postgresql", "http"],
+        choices=["postgresql", "http", "ctlogs"],
         help="Backfill source (default: from config)",
     )
     backfill.add_argument(
@@ -57,6 +60,16 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not start CertStream in the background",
     )
+    serve.add_argument(
+        "--backfill",
+        action="store_true",
+        help="Start CT/crt.sh backfill in the background",
+    )
+    serve.add_argument(
+        "--backfill-source",
+        choices=["postgresql", "http", "ctlogs"],
+        help="Backfill source when using --backfill (default: ctlogs)",
+    )
 
     export = subparsers.add_parser("export", help="Export domains to a file")
     export.add_argument("--format", choices=["csv"], default="csv")
@@ -65,6 +78,44 @@ def _build_parser() -> argparse.ArgumentParser:
     export.add_argument("--query", help="Filter domains containing this substring")
 
     subparsers.add_parser("stats", help="Print domain statistics")
+
+    purge = subparsers.add_parser("purge", help="Remove domains matching exclude_suffixes filters")
+    purge.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report how many rows would be deleted without changing the database",
+    )
+
+    purge_parked = subparsers.add_parser(
+        "purge-parked",
+        help="Remove domains whose apex DNS indicates parking/reseller status",
+    )
+    purge_parked.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report how many rows would be deleted without changing the database",
+    )
+    purge_parked.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Disable progress bar",
+    )
+    purge_parked.add_argument(
+        "--sample",
+        type=int,
+        metavar="N",
+        help="Uniform random sample of N apex domains (for testing)",
+    )
+    purge_parked.add_argument(
+        "--seed",
+        type=int,
+        help="Random seed for --sample (optional, for reproducible runs)",
+    )
+    purge_parked.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Clear cached DNS classifications before scanning",
+    )
 
     return parser
 
@@ -78,9 +129,13 @@ def cmd_backfill(args: argparse.Namespace) -> int:
             f"Backfill complete: {totals['domains']} new domains from "
             f"{totals['rows']} cert rows "
             f"({totals['skipped_chunks']} chunks skipped, "
-            f"{totals['failed_chunks']} failed)."
+            f"{totals['failed_chunks']} failed, "
+            f"{totals.get('skipped_logs', 0)} logs skipped, "
+            f"{totals.get('failed_logs', 0)} logs failed, "
+            f"{totals.get('skipped_parked', 0)} parked skipped)."
         )
-        return 0 if totals["failed_chunks"] == 0 else 1
+        failed = totals["failed_chunks"] + totals.get("failed_logs", 0)
+        return 0 if failed == 0 else 1
     finally:
         store.close()
 
@@ -99,7 +154,7 @@ def cmd_monitor(args: argparse.Namespace) -> int:
 def cmd_serve(args: argparse.Namespace) -> int:
     settings = load_settings(args.config, tlds=args.tlds)
     store = DomainStore(settings.database)
-    event_bus = LiveEventBus()
+    event_bus = DashboardEventBus()
     monitor = CertStreamMonitor(settings, store, event_bus=event_bus)
 
     start_monitor = settings.web.start_monitor and not args.no_monitor
@@ -107,7 +162,25 @@ def cmd_serve(args: argparse.Namespace) -> int:
         monitor.start_background()
         print("CertStream monitor started in background.")
 
-    app = create_app(settings, store, event_bus=event_bus, monitor=monitor)
+    backfill_runner = None
+    if args.backfill:
+        source = args.backfill_source or "ctlogs"
+        backfill_runner = BackfillRunner(
+            settings,
+            store,
+            source=source,
+            event_bus=event_bus,
+        )
+        backfill_runner.start()
+        print(f"Backfill started in background (source={source}).")
+
+    app = create_app(
+        settings,
+        store,
+        event_bus=event_bus,
+        monitor=monitor,
+        backfill_runner=backfill_runner,
+    )
     host = args.host or settings.web.host
     port = args.port or settings.web.port
     print(f"Dashboard available at http://{host}:{port}/")
@@ -115,6 +188,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         uvicorn.run(app, host=host, port=port, log_level="info")
         return 0
     finally:
+        if backfill_runner is not None:
+            backfill_runner.stop()
         monitor.stop()
         store.close()
 
@@ -152,6 +227,53 @@ def cmd_stats(args: argparse.Namespace) -> int:
         store.close()
 
 
+def cmd_purge(args: argparse.Namespace) -> int:
+    settings = load_settings(args.config, tlds=args.tlds)
+    store = DomainStore(settings.database)
+    try:
+        result = store.purge_excluded_suffixes(
+            settings.filters.exclude_suffixes,
+            dry_run=args.dry_run,
+        )
+        action = "Would delete" if args.dry_run else "Deleted"
+        print(
+            f"{action} {result['deleted']} of {result['scanned']} domains "
+            f"({result['remaining']} remaining)."
+        )
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_purge_parked(args: argparse.Namespace) -> int:
+    settings = load_settings(args.config, tlds=args.tlds)
+    store = DomainStore(settings.database)
+    try:
+        result = purge_parked_domains(
+            settings,
+            store,
+            dry_run=args.dry_run,
+            show_progress=not args.quiet,
+            sample_size=args.sample,
+            sample_seed=args.seed,
+            refresh_cache=args.refresh,
+        )
+        action = "Would delete" if args.dry_run else "Deleted"
+        sample_note = ""
+        if result.get("sample_size") is not None:
+            sample_note = f" (random sample of {result['scanned_apexes']}/{result['total_apexes']} apexes)"
+        print(
+            f"{action} {result['deleted']} domain rows across "
+            f"{result['parked_apexes']} parked apexes "
+            f"({result.get('active_apexes', 0)} active, "
+            f"{result.get('unknown_apexes', 0)} unknown, "
+            f"{result['scanned_apexes']} scanned){sample_note}."
+        )
+        return 0
+    finally:
+        store.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -172,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
         "serve": cmd_serve,
         "export": cmd_export,
         "stats": cmd_stats,
+        "purge": cmd_purge,
+        "purge-parked": cmd_purge_parked,
     }
     return commands[args.command](args)
 

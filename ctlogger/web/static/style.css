@@ -122,6 +122,56 @@ th { color: var(--muted); font-weight: 600; }
 .badge-completed { background: rgba(62, 207, 142, 0.15); color: var(--completed); }
 .badge-failed { background: rgba(255, 107, 107, 0.15); color: var(--failed); }
 .badge-running { background: rgba(246, 193, 119, 0.15); color: var(--running); }
+.badge-source { background: rgba(91, 157, 255, 0.15); color: var(--accent); text-transform: none; }
+
+.progress-list {
+  display: grid;
+  gap: 0.85rem;
+}
+
+.progress-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.85rem 1rem;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 0.55rem;
+}
+
+.progress-head strong {
+  font-size: 0.92rem;
+  font-weight: 600;
+}
+
+.progress-bar {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.progress-bar span {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), var(--live));
+  border-radius: 999px;
+}
+
+.progress-meta {
+  margin-top: 0.45rem;
+  font-size: 0.82rem;
+}
+
+.backfill-active {
+  margin-bottom: 1rem;
+  font-size: 0.95rem;
+}
 
 .filters {
   display: flex;

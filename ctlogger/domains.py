@@ -44,11 +44,41 @@ def match_tld(hostname: str, tlds: list[str]) -> str | None:
     return None
 
 
+def extract_apex(hostname: str, tld: str) -> str:
+    """Return the registrable apex domain for a hostname and configured TLD."""
+    host = hostname.lower().rstrip(".")
+    suffix = f".{tld.lower().lstrip('.')}"
+    if host == tld or host.endswith(suffix):
+        if host == tld:
+            return host
+        prefix = host[: -len(suffix)]
+        if not prefix:
+            return host
+        label = prefix.rsplit(".", 1)[-1]
+        return f"{label}{suffix}"
+    return host
+
+
+def is_excluded_suffix(hostname: str, exclude_suffixes: list[str]) -> bool:
+    """Return True if hostname matches a blocked suffix (exact or subdomain)."""
+    if not exclude_suffixes:
+        return False
+    host = hostname.lower().rstrip(".")
+    for suffix in sorted(exclude_suffixes, key=len, reverse=True):
+        cleaned = suffix.strip().lower().lstrip(".")
+        if not cleaned:
+            continue
+        if host == cleaned or host.endswith(f".{cleaned}"):
+            return True
+    return False
+
+
 def parse_name_value(
     name_value: str,
     *,
     tlds: list[str],
     exclude_wildcards: bool = False,
+    exclude_suffixes: list[str] | None = None,
 ) -> list[ParsedDomain]:
     """Parse a crt.sh NAME_VALUE field (may contain newlines) into domains."""
     results: list[ParsedDomain] = []
@@ -67,6 +97,8 @@ def parse_name_value(
         tld = match_tld(hostname, tlds)
         if tld is None:
             continue
+        if exclude_suffixes and is_excluded_suffix(hostname, exclude_suffixes):
+            continue
         if hostname in seen:
             continue
         seen.add(hostname)
@@ -82,6 +114,7 @@ def parse_cert_domains(
     *,
     tlds: list[str],
     exclude_wildcards: bool = False,
+    exclude_suffixes: list[str] | None = None,
 ) -> list[ParsedDomain]:
     """Parse domain names from a CertStream certificate update."""
     results: list[ParsedDomain] = []
@@ -99,6 +132,8 @@ def parse_cert_domains(
             continue
         tld = match_tld(hostname, tlds)
         if tld is None:
+            continue
+        if exclude_suffixes and is_excluded_suffix(hostname, exclude_suffixes):
             continue
         if hostname in seen:
             continue

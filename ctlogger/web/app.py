@@ -8,9 +8,11 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from ctlogger.certstream.monitor import CertStreamMonitor, LiveEventBus
+from ctlogger.certstream.monitor import CertStreamMonitor
 from ctlogger.config import Settings
 from ctlogger.storage.db import DomainStore
+from ctlogger.web.backfill_runner import BackfillRunner
+from ctlogger.web.event_bus import DashboardEventBus
 
 WEB_DIR = Path(__file__).resolve().parent
 TEMPLATES = Jinja2Templates(directory=str(WEB_DIR / "templates"))
@@ -20,14 +22,16 @@ def create_app(
     settings: Settings,
     store: DomainStore,
     *,
-    event_bus: LiveEventBus | None = None,
+    event_bus: DashboardEventBus | None = None,
     monitor: CertStreamMonitor | None = None,
+    backfill_runner: BackfillRunner | None = None,
 ) -> FastAPI:
     app = FastAPI(title="CTlogger", version="0.1.0")
     app.state.settings = settings
     app.state.store = store
     app.state.event_bus = event_bus
     app.state.monitor = monitor
+    app.state.backfill_runner = backfill_runner
 
     static_dir = WEB_DIR / "static"
     if static_dir.is_dir():
@@ -35,14 +39,14 @@ def create_app(
 
     @app.get("/", response_class=HTMLResponse)
     async def dashboard(request: Request) -> HTMLResponse:
-        stats = store.get_stats()
-        progress = store.get_backfill_progress()
+        status = store.get_backfill_status()
         return TEMPLATES.TemplateResponse(
             request,
             "dashboard.html",
             {
-                "stats": stats,
-                "progress": progress,
+                "stats": status["stats"],
+                "crtsh_progress": status["crtsh"],
+                "ctlogs_progress": status["ctlogs"],
                 "tlds": settings.tlds,
             },
         )
@@ -107,9 +111,20 @@ def create_app(
     async def api_backfill_progress() -> list[dict]:
         return store.get_backfill_progress()
 
+    @app.get("/api/ctlogs/progress")
+    async def api_ctlogs_progress() -> list[dict]:
+        return store.get_all_ct_log_progress()
+
+    @app.get("/api/backfill/status")
+    async def api_backfill_status() -> dict:
+        status = store.get_backfill_status()
+        runner: BackfillRunner | None = app.state.backfill_runner
+        status["runner_active"] = runner.is_running if runner else False
+        return status
+
     @app.get("/api/live")
     async def api_live(request: Request) -> StreamingResponse:
-        bus: LiveEventBus | None = app.state.event_bus
+        bus: DashboardEventBus | None = app.state.event_bus
 
         async def event_generator():
             if bus is None:
@@ -123,17 +138,7 @@ def create_app(
                     event = await async_queue.get()
                     if event is None:
                         break
-                    payload = json.dumps(
-                        {
-                            "domain": event.domain,
-                            "tld": event.tld,
-                            "first_seen": event.first_seen,
-                            "source": event.source,
-                            "issuer_ca": event.issuer_ca,
-                            "is_wildcard": event.is_wildcard,
-                        }
-                    )
-                    yield f"data: {payload}\n\n"
+                    yield f"data: {json.dumps(event)}\n\n"
             finally:
                 bus.unsubscribe(async_queue)
 

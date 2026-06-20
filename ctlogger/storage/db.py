@@ -33,6 +33,25 @@ CREATE TABLE IF NOT EXISTS backfill_progress (
     error_message TEXT,
     PRIMARY KEY (tld, chunk_start, chunk_end)
 );
+
+CREATE TABLE IF NOT EXISTS ct_log_progress (
+    log_id TEXT PRIMARY KEY,
+    log_url TEXT NOT NULL,
+    log_description TEXT,
+    lowest_index INTEGER NOT NULL,
+    tree_size INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    entries_processed INTEGER NOT NULL DEFAULT 0,
+    completed_at TEXT,
+    error_message TEXT
+);
+
+CREATE TABLE IF NOT EXISTS apex_dns (
+    apex TEXT PRIMARY KEY,
+    classification TEXT NOT NULL,
+    signals TEXT,
+    checked_at TEXT NOT NULL
+);
 """
 
 
@@ -78,7 +97,18 @@ class DomainStore:
     def _init_schema(self) -> None:
         with self._lock:
             self._conn.executescript(SCHEMA)
+            self._migrate_schema()
             self._conn.commit()
+
+    def _migrate_schema(self) -> None:
+        columns = {
+            row[1]
+            for row in self._conn.execute("PRAGMA table_info(ct_log_progress)").fetchall()
+        }
+        if "log_description" not in columns:
+            self._conn.execute(
+                "ALTER TABLE ct_log_progress ADD COLUMN log_description TEXT"
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -213,6 +243,154 @@ class DomainStore:
             ).fetchone()
         return row is not None and row["status"] == "completed"
 
+    def get_ct_log_progress(self, log_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT log_id, log_url, log_description, lowest_index, tree_size, status,
+                       entries_processed, completed_at, error_message
+                FROM ct_log_progress
+                WHERE log_id = ?
+                """,
+                (log_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_all_ct_log_progress(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT log_id, log_url, log_description, lowest_index, tree_size, status,
+                       entries_processed, completed_at, error_message
+                FROM ct_log_progress
+                ORDER BY
+                    CASE status WHEN 'running' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END,
+                    log_description,
+                    log_id
+                """
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_backfill_status(self) -> dict[str, Any]:
+        ct_logs = self.get_all_ct_log_progress()
+        crtsh = self.get_backfill_progress()
+        running_ct = sum(1 for row in ct_logs if row["status"] == "running")
+        running_crtsh = sum(1 for row in crtsh if row["status"] == "running")
+        return {
+            "active": running_ct > 0 or running_crtsh > 0,
+            "ctlogs": ct_logs,
+            "crtsh": crtsh,
+            "stats": self.get_stats(),
+        }
+
+    def mark_ct_log_started(
+        self,
+        *,
+        log_id: str,
+        log_url: str,
+        lowest_index: int,
+        tree_size: int,
+        entries_processed: int = 0,
+        log_description: str | None = None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO ct_log_progress (
+                    log_id, log_url, log_description, lowest_index, tree_size,
+                    status, entries_processed
+                ) VALUES (?, ?, ?, ?, ?, 'running', ?)
+                ON CONFLICT(log_id) DO UPDATE SET
+                    log_url = excluded.log_url,
+                    log_description = COALESCE(excluded.log_description, ct_log_progress.log_description),
+                    lowest_index = excluded.lowest_index,
+                    tree_size = excluded.tree_size,
+                    status = 'running',
+                    entries_processed = excluded.entries_processed,
+                    error_message = NULL
+                """,
+                (log_id, log_url, log_description, lowest_index, tree_size, entries_processed),
+            )
+            self._conn.commit()
+
+    def mark_ct_log_completed(
+        self,
+        *,
+        log_id: str,
+        log_url: str,
+        lowest_index: int,
+        tree_size: int,
+        entries_processed: int,
+        log_description: str | None = None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO ct_log_progress (
+                    log_id, log_url, log_description, lowest_index, tree_size, status,
+                    entries_processed, completed_at
+                ) VALUES (?, ?, ?, ?, ?, 'completed', ?, ?)
+                ON CONFLICT(log_id) DO UPDATE SET
+                    log_url = excluded.log_url,
+                    log_description = COALESCE(excluded.log_description, ct_log_progress.log_description),
+                    lowest_index = excluded.lowest_index,
+                    tree_size = excluded.tree_size,
+                    status = 'completed',
+                    entries_processed = excluded.entries_processed,
+                    completed_at = excluded.completed_at,
+                    error_message = NULL
+                """,
+                (
+                    log_id,
+                    log_url,
+                    log_description,
+                    lowest_index,
+                    tree_size,
+                    entries_processed,
+                    _utc_now_iso(),
+                ),
+            )
+            self._conn.commit()
+
+    def mark_ct_log_failed(
+        self,
+        *,
+        log_id: str,
+        log_url: str,
+        lowest_index: int,
+        tree_size: int,
+        entries_processed: int,
+        error_message: str,
+        log_description: str | None = None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO ct_log_progress (
+                    log_id, log_url, log_description, lowest_index, tree_size, status,
+                    entries_processed, error_message
+                ) VALUES (?, ?, ?, ?, ?, 'failed', ?, ?)
+                ON CONFLICT(log_id) DO UPDATE SET
+                    log_url = excluded.log_url,
+                    log_description = COALESCE(excluded.log_description, ct_log_progress.log_description),
+                    lowest_index = excluded.lowest_index,
+                    tree_size = excluded.tree_size,
+                    status = 'failed',
+                    entries_processed = excluded.entries_processed,
+                    error_message = excluded.error_message
+                """,
+                (
+                    log_id,
+                    log_url,
+                    log_description,
+                    lowest_index,
+                    tree_size,
+                    entries_processed,
+                    error_message,
+                ),
+            )
+            self._conn.commit()
+
     def get_backfill_progress(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
@@ -224,6 +402,119 @@ class DomainStore:
                 """
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def purge_excluded_suffixes(
+        self,
+        exclude_suffixes: list[str],
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        from ctlogger.domains import is_excluded_suffix
+
+        with self._lock:
+            rows = self._conn.execute("SELECT domain FROM domains").fetchall()
+            to_delete = [
+                row["domain"]
+                for row in rows
+                if is_excluded_suffix(row["domain"], exclude_suffixes)
+            ]
+            if not dry_run and to_delete:
+                self._conn.executemany(
+                    "DELETE FROM domains WHERE domain = ?",
+                    [(domain,) for domain in to_delete],
+                )
+                self._conn.commit()
+
+        remaining = len(rows) - len(to_delete)
+        return {
+            "scanned": len(rows),
+            "deleted": len(to_delete),
+            "remaining": remaining,
+            "dry_run": dry_run,
+        }
+
+    def get_apex_dns(self, apex: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT apex, classification, signals, checked_at FROM apex_dns WHERE apex = ?",
+                (apex,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def upsert_apex_dns(
+        self,
+        *,
+        apex: str,
+        classification: str,
+        signals: list[str],
+    ) -> None:
+        import json
+
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO apex_dns (apex, classification, signals, checked_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(apex) DO UPDATE SET
+                    classification = excluded.classification,
+                    signals = excluded.signals,
+                    checked_at = excluded.checked_at
+                """,
+                (apex, classification, json.dumps(signals), _utc_now_iso()),
+            )
+            self._conn.commit()
+
+    def iter_distinct_apexes(self, tlds: list[str]) -> Iterator[str]:
+        from ctlogger.domains import extract_apex
+
+        with self._lock:
+            rows = self._conn.execute("SELECT domain, tld FROM domains").fetchall()
+
+        seen: set[str] = set()
+        for row in rows:
+            apex = extract_apex(row["domain"], row["tld"])
+            if apex in seen:
+                continue
+            seen.add(apex)
+            yield apex
+
+    def delete_domains_for_apexes(self, apexes: list[str]) -> int:
+        from ctlogger.domains import extract_apex
+
+        if not apexes:
+            return 0
+        apex_set = set(apexes)
+        with self._lock:
+            rows = self._conn.execute("SELECT domain, tld FROM domains").fetchall()
+            to_delete = [
+                row["domain"]
+                for row in rows
+                if extract_apex(row["domain"], row["tld"]) in apex_set
+            ]
+            if to_delete:
+                self._conn.executemany(
+                    "DELETE FROM domains WHERE domain = ?",
+                    [(domain,) for domain in to_delete],
+                )
+                self._conn.commit()
+        return len(to_delete)
+
+    def clear_apex_dns_cache(self) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM apex_dns")
+            self._conn.commit()
+
+    def count_domains_for_apexes(self, apexes: list[str]) -> int:
+        from ctlogger.domains import extract_apex
+
+        if not apexes:
+            return 0
+        apex_set = set(apexes)
+        with self._lock:
+            rows = self._conn.execute("SELECT domain, tld FROM domains").fetchall()
+        return sum(
+            1 for row in rows if extract_apex(row["domain"], row["tld"]) in apex_set
+        )
 
     def get_stats(self) -> dict[str, Any]:
         with self._lock:

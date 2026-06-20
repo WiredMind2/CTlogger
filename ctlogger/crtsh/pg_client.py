@@ -20,17 +20,17 @@ class PgCertRow:
 
 CHUNK_QUERY = """
 SELECT
-    ca.NAME AS issuer_name,
+    MIN(ca.NAME) AS issuer_name,
     cai.NAME_VALUE AS name_value,
     MIN(ctle.ENTRY_TIMESTAMP) AS first_seen
-FROM certificate_and_identities cai
-JOIN certificate c ON cai.CERTIFICATE_ID = c.ID
-JOIN ct_log_entry ctle ON c.ID = ctle.CERTIFICATE_ID
+FROM ct_log_entry ctle
+JOIN certificate c ON c.ID = ctle.CERTIFICATE_ID
+JOIN certificate_and_identities cai ON cai.CERTIFICATE_ID = c.ID
 JOIN ca ON c.ISSUER_CA_ID = ca.ID
 WHERE reverse(lower(cai.NAME_VALUE)) LIKE reverse(lower(%(pattern)s))
-GROUP BY ca.NAME, cai.NAME_VALUE, c.CERTIFICATE
-HAVING MIN(ctle.ENTRY_TIMESTAMP) >= %(chunk_start)s
-   AND MIN(ctle.ENTRY_TIMESTAMP) < %(chunk_end)s
+  AND ctle.ENTRY_TIMESTAMP >= %(chunk_start)s
+  AND ctle.ENTRY_TIMESTAMP < %(chunk_end)s
+GROUP BY cai.NAME_VALUE
 ORDER BY first_seen DESC
 """
 

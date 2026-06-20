@@ -1,4 +1,7 @@
 certstream>=1.12
+dnspython>=2.6.0
+cryptography>=42.0.0
+asn1crypto>=1.5.0
 fastapi>=0.115.0
 jinja2>=3.1.0
 psycopg[binary]>=3.1.0

@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ctlogger.config import Settings
+from ctlogger.config import DnsFilterSettings, Settings
 from ctlogger.crtsh.backfill import iter_date_chunks, run_backfill
 from ctlogger.crtsh.http_client import CrtShHttpClient
 from ctlogger.crtsh.pg_client import PgCertRow
@@ -22,6 +22,7 @@ def test_http_backfill_warns_on_truncation(tmp_path, capsys):
         tlds=["ai"],
         lookback_days=30,
         database=str(tmp_path / "test.db"),
+        dns_filter=DnsFilterSettings(enabled=False),
     )
     settings.crtsh.source = "http"
     store = DomainStore(settings.database)
@@ -52,6 +53,7 @@ def test_pg_backfill_skips_completed_chunks(tmp_path):
         tlds=["ai"],
         lookback_days=7,
         database=str(tmp_path / "test.db"),
+        dns_filter=DnsFilterSettings(enabled=False),
     )
     settings.crtsh.postgresql.chunk_days = 7
     store = DomainStore(settings.database)
