@@ -6,6 +6,76 @@
   <p class="muted">Tracking configured TLDs: {{ tlds | join(', ') }}</p>
 </section>
 
+<section class="panel controls-panel">
+  <div class="panel-header">
+    <h2>Controls</h2>
+  </div>
+
+  <div class="control-group">
+    <h3 class="control-heading">Services</h3>
+    <div class="control-row">
+      <div class="control-label">
+        <strong>CertStream monitor</strong>
+        <span id="monitor-status" class="badge badge-completed">Stopped</span>
+      </div>
+      <div class="btn-group">
+        <button type="button" class="btn btn-start" id="monitor-start">Start</button>
+        <button type="button" class="btn btn-stop" id="monitor-stop">Stop</button>
+      </div>
+    </div>
+    <div class="control-row">
+      <div class="control-label">
+        <strong>Backfill</strong>
+        <span id="runner-status" class="badge badge-completed">Stopped</span>
+      </div>
+      <div class="btn-group">
+        <label class="inline-select">
+          <span class="muted">Source</span>
+          <select id="backfill-source">
+            <option value="ctlogs">CT logs</option>
+            <option value="postgresql">crt.sh (PostgreSQL)</option>
+            <option value="http">crt.sh (HTTP)</option>
+          </select>
+        </label>
+        <button type="button" class="btn btn-start" id="backfill-start">Start</button>
+        <button type="button" class="btn btn-stop" id="backfill-stop">Stop</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="control-group">
+    <h3 class="control-heading">TLDs to parse</h3>
+    <div class="toggle-grid" id="tld-toggles">
+      {% for tld in tlds %}
+      <button
+        type="button"
+        class="toggle-btn{% if tld in controls.enabled_tlds %} is-on{% endif %}"
+        data-tld="{{ tld }}"
+        aria-pressed="{{ 'true' if tld in controls.enabled_tlds else 'false' }}"
+      >.{{ tld }}</button>
+      {% endfor %}
+    </div>
+  </div>
+
+  <div class="control-group">
+    <h3 class="control-heading">Filters</h3>
+    <div class="toggle-grid">
+      <button
+        type="button"
+        class="toggle-btn{% if controls.exclude_wildcards %} is-on{% endif %}"
+        id="toggle-wildcards"
+        aria-pressed="{{ 'true' if controls.exclude_wildcards else 'false' }}"
+      >Exclude wildcards</button>
+      <button
+        type="button"
+        class="toggle-btn{% if controls.dns_filter_enabled %} is-on{% endif %}"
+        id="toggle-dns-filter"
+        aria-pressed="{{ 'true' if controls.dns_filter_enabled else 'false' }}"
+      >DNS parking filter</button>
+    </div>
+  </div>
+</section>
+
 <section class="stats-grid">
   <article class="stat-card">
     <span class="stat-label">Total domains</span>

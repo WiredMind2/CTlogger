@@ -17,6 +17,7 @@ from ctlogger.storage.db import DomainStore
 from ctlogger.web.app import create_app
 from ctlogger.web.backfill_runner import BackfillRunner
 from ctlogger.web.event_bus import DashboardEventBus
+from ctlogger.web.runtime_controls import RuntimeControls
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -155,23 +156,24 @@ def cmd_serve(args: argparse.Namespace) -> int:
     settings = load_settings(args.config, tlds=args.tlds)
     store = DomainStore(settings.database)
     event_bus = DashboardEventBus()
-    monitor = CertStreamMonitor(settings, store, event_bus=event_bus)
+    controls = RuntimeControls(settings)
+    monitor = CertStreamMonitor(settings, store, event_bus=event_bus, controls=controls)
 
     start_monitor = settings.web.start_monitor and not args.no_monitor
     if start_monitor:
         monitor.start_background()
         print("CertStream monitor started in background.")
 
-    backfill_runner = None
+    backfill_runner = BackfillRunner(
+        settings,
+        store,
+        source=args.backfill_source if args.backfill else None,
+        event_bus=event_bus,
+        controls=controls,
+    )
     if args.backfill:
         source = args.backfill_source or "ctlogs"
-        backfill_runner = BackfillRunner(
-            settings,
-            store,
-            source=source,
-            event_bus=event_bus,
-        )
-        backfill_runner.start()
+        backfill_runner.start(source=source)
         print(f"Backfill started in background (source={source}).")
 
     app = create_app(
@@ -180,6 +182,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         event_bus=event_bus,
         monitor=monitor,
         backfill_runner=backfill_runner,
+        controls=controls,
     )
     host = args.host or settings.web.host
     port = args.port or settings.web.port
@@ -188,8 +191,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         uvicorn.run(app, host=host, port=port, log_level="info")
         return 0
     finally:
-        if backfill_runner is not None:
-            backfill_runner.stop()
+        backfill_runner.stop()
         monitor.stop()
         store.close()
 

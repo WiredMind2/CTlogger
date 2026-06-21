@@ -28,7 +28,15 @@ def run_ctlogs_backfill(
     limit: int | None = None,
     event_bus: DashboardEventBus | None = None,
     parking_filter: ParkingFilter | None = None,
+    tlds: list[str] | None = None,
+    exclude_wildcards: bool | None = None,
 ) -> dict[str, int]:
+    active_tlds = tlds if tlds is not None else settings.tlds
+    wildcard_filter = (
+        exclude_wildcards
+        if exclude_wildcards is not None
+        else settings.filters.exclude_wildcards
+    )
     totals = {
         "rows": 0,
         "domains": 0,
@@ -164,8 +172,8 @@ def run_ctlogs_backfill(
                 if row.dns_names:
                     parsed = parse_cert_domains(
                         row.dns_names,
-                        tlds=settings.tlds,
-                        exclude_wildcards=settings.filters.exclude_wildcards,
+                        tlds=active_tlds,
+                        exclude_wildcards=wildcard_filter,
                         exclude_suffixes=settings.filters.exclude_suffixes,
                     )
                     for domain in parsed:

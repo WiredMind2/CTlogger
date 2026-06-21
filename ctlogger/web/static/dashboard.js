@@ -155,6 +155,9 @@
         backfillStatus.className = "badge badge-completed";
       }
       renderBackfillProgress(status.ctlogs);
+      if (status.controls) {
+        renderControls(status.controls);
+      }
     } catch (_err) {
       // Ignore polling errors; SSE may still be connected.
     }
@@ -174,4 +177,183 @@
 
   pollBackfillStatus();
   setInterval(pollBackfillStatus, 3000);
+
+  initControls();
 })();
+
+function initControls() {
+  const monitorStart = document.getElementById("monitor-start");
+  const monitorStop = document.getElementById("monitor-stop");
+  const backfillStart = document.getElementById("backfill-start");
+  const backfillStop = document.getElementById("backfill-stop");
+  const backfillSource = document.getElementById("backfill-source");
+  const tldToggles = document.getElementById("tld-toggles");
+  const toggleWildcards = document.getElementById("toggle-wildcards");
+  const toggleDnsFilter = document.getElementById("toggle-dns-filter");
+
+  if (monitorStart) {
+    monitorStart.addEventListener("click", function () {
+      postControl("/api/controls/monitor/start");
+    });
+  }
+  if (monitorStop) {
+    monitorStop.addEventListener("click", function () {
+      postControl("/api/controls/monitor/stop");
+    });
+  }
+  if (backfillStart) {
+    backfillStart.addEventListener("click", function () {
+      const source = backfillSource ? backfillSource.value : null;
+      postControl("/api/controls/backfill/start", { source: source });
+    });
+  }
+  if (backfillStop) {
+    backfillStop.addEventListener("click", function () {
+      postControl("/api/controls/backfill/stop");
+    });
+  }
+  if (backfillSource) {
+    backfillSource.addEventListener("change", function () {
+      patchControl("/api/controls/settings", { backfill_source: backfillSource.value });
+    });
+  }
+  if (tldToggles) {
+    tldToggles.addEventListener("click", function (event) {
+      const button = event.target.closest("[data-tld]");
+      if (!button) return;
+      const tld = button.getAttribute("data-tld");
+      const enabled = !button.classList.contains("is-on");
+      patchControl("/api/controls/tlds/" + encodeURIComponent(tld), { enabled: enabled })
+        .then(function (state) {
+          renderControls(state);
+        })
+        .catch(function () {
+          // Re-sync on failure.
+          refreshControls();
+        });
+    });
+  }
+  if (toggleWildcards) {
+    toggleWildcards.addEventListener("click", function () {
+      const enabled = !toggleWildcards.classList.contains("is-on");
+      patchControl("/api/controls/settings", { exclude_wildcards: enabled })
+        .then(renderControls)
+        .catch(refreshControls);
+    });
+  }
+  if (toggleDnsFilter) {
+    toggleDnsFilter.addEventListener("click", function () {
+      const enabled = !toggleDnsFilter.classList.contains("is-on");
+      patchControl("/api/controls/settings", { dns_filter_enabled: enabled })
+        .then(renderControls)
+        .catch(refreshControls);
+    });
+  }
+
+  refreshControls();
+  setInterval(refreshControls, 5000);
+}
+
+async function postControl(url, body) {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}),
+  });
+  if (!response.ok) {
+    const detail = await readErrorDetail(response);
+    window.alert(detail || "Request failed");
+    await refreshControls();
+    return null;
+  }
+  const state = await response.json();
+  renderControls(state);
+  return state;
+}
+
+async function patchControl(url, body) {
+  const response = await fetch(url, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const detail = await readErrorDetail(response);
+    window.alert(detail || "Request failed");
+    await refreshControls();
+    return null;
+  }
+  const state = await response.json();
+  renderControls(state);
+  return state;
+}
+
+async function refreshControls() {
+  try {
+    const response = await fetch("/api/controls");
+    if (!response.ok) return;
+    renderControls(await response.json());
+  } catch (_err) {
+    // Ignore polling errors.
+  }
+}
+
+function renderControls(state) {
+  if (!state) return;
+
+  const monitorStatus = document.getElementById("monitor-status");
+  const runnerStatus = document.getElementById("runner-status");
+  const backfillSource = document.getElementById("backfill-source");
+  const monitorStart = document.getElementById("monitor-start");
+  const monitorStop = document.getElementById("monitor-stop");
+  const backfillStart = document.getElementById("backfill-start");
+  const backfillStop = document.getElementById("backfill-stop");
+  const toggleWildcards = document.getElementById("toggle-wildcards");
+  const toggleDnsFilter = document.getElementById("toggle-dns-filter");
+
+  setServiceBadge(monitorStatus, state.monitor_running, "Running", "Stopped");
+  setServiceBadge(runnerStatus, state.backfill_running, "Running", "Stopped");
+
+  if (monitorStart) monitorStart.disabled = !!state.monitor_running;
+  if (monitorStop) monitorStop.disabled = !state.monitor_running;
+  if (backfillStart) backfillStart.disabled = !!state.backfill_running;
+  if (backfillStop) backfillStop.disabled = !state.backfill_running;
+
+  if (backfillSource && state.backfill_source) {
+    backfillSource.value = state.backfill_source;
+  }
+
+  document.querySelectorAll("#tld-toggles [data-tld]").forEach(function (button) {
+    const tld = button.getAttribute("data-tld");
+    const enabled = state.enabled_tlds && state.enabled_tlds.indexOf(tld) !== -1;
+    button.classList.toggle("is-on", enabled);
+    button.setAttribute("aria-pressed", enabled ? "true" : "false");
+  });
+
+  setToggleButton(toggleWildcards, !!state.exclude_wildcards);
+  setToggleButton(toggleDnsFilter, !!state.dns_filter_enabled);
+}
+
+function setServiceBadge(element, running, runningLabel, stoppedLabel) {
+  if (!element) return;
+  element.textContent = running ? runningLabel : stoppedLabel;
+  element.className = "badge " + (running ? "badge-running" : "badge-stopped");
+}
+
+function setToggleButton(button, enabled) {
+  if (!button) return;
+  button.classList.toggle("is-on", enabled);
+  button.setAttribute("aria-pressed", enabled ? "true" : "false");
+}
+
+async function readErrorDetail(response) {
+  try {
+    const data = await response.json();
+    if (data && data.detail) {
+      return typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
+    }
+  } catch (_err) {
+    // Ignore JSON parse errors.
+  }
+  return "";
+}

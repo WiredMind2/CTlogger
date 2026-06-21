@@ -2,20 +2,47 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any, Literal
 
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel
 
 from ctlogger.certstream.monitor import CertStreamMonitor
 from ctlogger.config import Settings
 from ctlogger.storage.db import DomainStore
 from ctlogger.web.backfill_runner import BackfillRunner
 from ctlogger.web.event_bus import DashboardEventBus
+from ctlogger.web.runtime_controls import RuntimeControls
 
 WEB_DIR = Path(__file__).resolve().parent
 TEMPLATES = Jinja2Templates(directory=str(WEB_DIR / "templates"))
+
+
+class TldToggleRequest(BaseModel):
+    enabled: bool
+
+
+class SettingsUpdateRequest(BaseModel):
+    exclude_wildcards: bool | None = None
+    dns_filter_enabled: bool | None = None
+    backfill_source: Literal["ctlogs", "postgresql", "http"] | None = None
+
+
+class BackfillStartRequest(BaseModel):
+    source: Literal["ctlogs", "postgresql", "http"] | None = None
+
+
+def _controls_state(app: FastAPI) -> dict[str, Any]:
+    controls: RuntimeControls = app.state.controls
+    monitor: CertStreamMonitor | None = app.state.monitor
+    runner: BackfillRunner | None = app.state.backfill_runner
+    return controls.to_dict(
+        monitor_running=monitor.is_running if monitor else False,
+        backfill_running=runner.is_running if runner else False,
+    )
 
 
 def create_app(
@@ -25,13 +52,16 @@ def create_app(
     event_bus: DashboardEventBus | None = None,
     monitor: CertStreamMonitor | None = None,
     backfill_runner: BackfillRunner | None = None,
+    controls: RuntimeControls | None = None,
 ) -> FastAPI:
+    resolved_controls = controls or RuntimeControls(settings)
     app = FastAPI(title="CTlogger", version="0.1.0")
     app.state.settings = settings
     app.state.store = store
     app.state.event_bus = event_bus
     app.state.monitor = monitor
     app.state.backfill_runner = backfill_runner
+    app.state.controls = resolved_controls
 
     static_dir = WEB_DIR / "static"
     if static_dir.is_dir():
@@ -48,6 +78,7 @@ def create_app(
                 "crtsh_progress": status["crtsh"],
                 "ctlogs_progress": status["ctlogs"],
                 "tlds": settings.tlds,
+                "controls": _controls_state(app),
             },
         )
 
@@ -120,7 +151,65 @@ def create_app(
         status = store.get_backfill_status()
         runner: BackfillRunner | None = app.state.backfill_runner
         status["runner_active"] = runner.is_running if runner else False
+        status["controls"] = _controls_state(app)
         return status
+
+    @app.get("/api/controls")
+    async def api_controls() -> dict:
+        return _controls_state(app)
+
+    @app.post("/api/controls/monitor/start")
+    async def api_monitor_start() -> dict:
+        monitor: CertStreamMonitor | None = app.state.monitor
+        if monitor is None:
+            raise HTTPException(status_code=503, detail="Monitor is not available")
+        monitor.start_background()
+        return _controls_state(app)
+
+    @app.post("/api/controls/monitor/stop")
+    async def api_monitor_stop() -> dict:
+        monitor: CertStreamMonitor | None = app.state.monitor
+        if monitor is None:
+            raise HTTPException(status_code=503, detail="Monitor is not available")
+        monitor.stop()
+        return _controls_state(app)
+
+    @app.post("/api/controls/backfill/start")
+    async def api_backfill_start(body: BackfillStartRequest = BackfillStartRequest()) -> dict:
+        runner: BackfillRunner | None = app.state.backfill_runner
+        if runner is None:
+            raise HTTPException(status_code=503, detail="Backfill runner is not available")
+        if not app.state.controls.active_tlds:
+            raise HTTPException(status_code=400, detail="Enable at least one TLD before backfill")
+        runner.start(source=body.source)
+        return _controls_state(app)
+
+    @app.post("/api/controls/backfill/stop")
+    async def api_backfill_stop() -> dict:
+        runner: BackfillRunner | None = app.state.backfill_runner
+        if runner is None:
+            raise HTTPException(status_code=503, detail="Backfill runner is not available")
+        runner.stop()
+        return _controls_state(app)
+
+    @app.patch("/api/controls/tlds/{tld}")
+    async def api_toggle_tld(tld: str, body: TldToggleRequest) -> dict:
+        try:
+            app.state.controls.set_tld_enabled(tld, body.enabled)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _controls_state(app)
+
+    @app.patch("/api/controls/settings")
+    async def api_update_settings(body: SettingsUpdateRequest) -> dict:
+        controls: RuntimeControls = app.state.controls
+        if body.exclude_wildcards is not None:
+            controls.exclude_wildcards = body.exclude_wildcards
+        if body.dns_filter_enabled is not None:
+            controls.dns_filter_enabled = body.dns_filter_enabled
+        if body.backfill_source is not None:
+            controls.set_backfill_source(body.backfill_source)
+        return _controls_state(app)
 
     @app.get("/api/live")
     async def api_live(request: Request) -> StreamingResponse:

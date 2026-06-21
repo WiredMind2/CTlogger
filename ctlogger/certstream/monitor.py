@@ -7,6 +7,7 @@ from typing import Callable
 
 from ctlogger.config import Settings
 from ctlogger.dns.filter import ParkingFilter
+from ctlogger.web.runtime_controls import RuntimeControls
 from ctlogger.dns.ingest import upsert_domain_if_allowed
 from ctlogger.domains import parse_cert_domains
 from ctlogger.storage.db import DomainStore
@@ -25,16 +26,22 @@ class CertStreamMonitor:
         *,
         event_bus: DashboardEventBus | None = None,
         listen_fn: Callable | None = None,
+        controls: RuntimeControls | None = None,
     ) -> None:
         self.settings = settings
         self.store = store
         self.event_bus = event_bus
+        self.controls = controls or RuntimeControls(settings)
         self._listen_fn = listen_fn
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._parking_filter: ParkingFilter | None = None
-        if settings.dns_filter.enabled:
+        if self.controls.dns_filter_enabled:
             self._parking_filter = ParkingFilter(settings, store)
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
 
     def _handle_message(self, message: dict, _context: dict | None = None) -> None:
         if message.get("message_type") != "certificate_update":
@@ -47,18 +54,19 @@ class CertStreamMonitor:
 
         parsed = parse_cert_domains(
             all_domains,
-            tlds=self.settings.tlds,
-            exclude_wildcards=self.settings.filters.exclude_wildcards,
+            tlds=self.controls.active_tlds,
+            exclude_wildcards=self.controls.exclude_wildcards,
             exclude_suffixes=self.settings.filters.exclude_suffixes,
         )
         if not parsed:
             return
 
+        parking_filter = self._get_parking_filter()
         now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
         for domain in parsed:
             result = upsert_domain_if_allowed(
                 self.store,
-                self._parking_filter,
+                parking_filter,
                 domain,
                 first_seen=now,
                 source="certstream",
@@ -103,8 +111,15 @@ class CertStreamMonitor:
                 print(f"CertStream disconnected: {exc}")
                 time.sleep(self.settings.certstream.reconnect_delay_seconds)
 
+    def _get_parking_filter(self) -> ParkingFilter | None:
+        if not self.controls.dns_filter_enabled:
+            return None
+        if self._parking_filter is None:
+            self._parking_filter = ParkingFilter(self.settings, self.store)
+        return self._parking_filter
+
     def start_background(self) -> None:
-        if self._thread and self._thread.is_alive():
+        if self.is_running:
             return
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="certstream-monitor", daemon=True)
@@ -112,8 +127,12 @@ class CertStreamMonitor:
 
     def stop(self) -> None:
         self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
         if self._parking_filter is not None:
             self._parking_filter.close()
+            self._parking_filter = None
 
     def run_foreground(self) -> None:
         print("Starting CertStream monitor (Ctrl+C to stop)...")

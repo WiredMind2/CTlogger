@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 from ctlogger.config import Settings
 from ctlogger.crtsh.backfill import run_backfill
+from ctlogger.web.runtime_controls import RuntimeControls
 
 if TYPE_CHECKING:
     from ctlogger.storage.db import DomainStore
@@ -21,11 +22,13 @@ class BackfillRunner:
         *,
         source: str | None = None,
         event_bus: DashboardEventBus | None = None,
+        controls: RuntimeControls | None = None,
     ) -> None:
         self.settings = settings
         self.store = store
         self.source = source
         self.event_bus = event_bus
+        self.controls = controls or RuntimeControls(settings)
         self._thread: threading.Thread | None = None
         self._running = threading.Event()
 
@@ -33,9 +36,11 @@ class BackfillRunner:
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
-    def start(self) -> None:
+    def start(self, *, source: str | None = None) -> None:
         if self.is_running:
             return
+        if source is not None:
+            self.controls.set_backfill_source(source)
         self._running.set()
         self._thread = threading.Thread(
             target=self._run,
@@ -52,8 +57,11 @@ class BackfillRunner:
             run_backfill(
                 self.settings,
                 self.store,
-                source=self.source,
+                source=self.controls.backfill_source,
                 event_bus=self.event_bus,
+                tlds=self.controls.active_tlds,
+                exclude_wildcards=self.controls.exclude_wildcards,
+                dns_filter_enabled=self.controls.dns_filter_enabled,
             )
         finally:
             if self.event_bus is not None:

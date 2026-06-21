@@ -50,8 +50,22 @@ def run_backfill(
     source: str | None = None,
     limit: int | None = None,
     event_bus: DashboardEventBus | None = None,
+    tlds: list[str] | None = None,
+    exclude_wildcards: bool | None = None,
+    dns_filter_enabled: bool | None = None,
 ) -> dict[str, int]:
     source_name = source or settings.crtsh.source
+    active_tlds = tlds if tlds is not None else settings.tlds
+    wildcard_filter = (
+        exclude_wildcards
+        if exclude_wildcards is not None
+        else settings.filters.exclude_wildcards
+    )
+    use_dns_filter = (
+        dns_filter_enabled
+        if dns_filter_enabled is not None
+        else settings.dns_filter.enabled or settings.dns_filter.enabled_on_backfill
+    )
     totals = {
         "rows": 0,
         "domains": 0,
@@ -63,7 +77,7 @@ def run_backfill(
     }
 
     parking_filter: ParkingFilter | None = None
-    if settings.dns_filter.enabled or settings.dns_filter.enabled_on_backfill:
+    if use_dns_filter:
         parking_filter = ParkingFilter(settings, store)
 
     try:
@@ -72,7 +86,13 @@ def run_backfill(
 
         if source_name == "ctlogs":
             return run_ctlogs_backfill(
-                settings, store, limit=limit, event_bus=event_bus, parking_filter=parking_filter
+                settings,
+                store,
+                limit=limit,
+                event_bus=event_bus,
+                parking_filter=parking_filter,
+                tlds=active_tlds,
+                exclude_wildcards=wildcard_filter,
             )
 
         if source_name == "http":
@@ -80,9 +100,25 @@ def run_backfill(
                 "WARNING: HTTP backfill may return truncated results for large TLDs. "
                 "Use postgresql source for complete coverage."
             )
-            return _run_http_backfill(settings, store, totals, limit=limit, parking_filter=parking_filter)
+            return _run_http_backfill(
+                settings,
+                store,
+                totals,
+                limit=limit,
+                parking_filter=parking_filter,
+                tlds=active_tlds,
+                exclude_wildcards=wildcard_filter,
+            )
 
-        return _run_pg_backfill(settings, store, totals, limit=limit, parking_filter=parking_filter)
+        return _run_pg_backfill(
+            settings,
+            store,
+            totals,
+            limit=limit,
+            parking_filter=parking_filter,
+            tlds=active_tlds,
+            exclude_wildcards=wildcard_filter,
+        )
     finally:
         if parking_filter is not None:
             parking_filter.close()
@@ -95,13 +131,21 @@ def _process_rows(
     rows: list,
     *,
     parking_filter: ParkingFilter | None = None,
+    tlds: list[str] | None = None,
+    exclude_wildcards: bool | None = None,
 ) -> None:
+    active_tlds = tlds if tlds is not None else settings.tlds
+    wildcard_filter = (
+        exclude_wildcards
+        if exclude_wildcards is not None
+        else settings.filters.exclude_wildcards
+    )
     for row in rows:
         totals["rows"] += 1
         parsed = parse_name_value(
             row.name_value,
-            tlds=settings.tlds,
-            exclude_wildcards=settings.filters.exclude_wildcards,
+            tlds=active_tlds,
+            exclude_wildcards=wildcard_filter,
             exclude_suffixes=settings.filters.exclude_suffixes,
         )
         for domain in parsed:
@@ -124,11 +168,19 @@ def _run_pg_backfill(
     *,
     limit: int | None = None,
     parking_filter: ParkingFilter | None = None,
+    tlds: list[str] | None = None,
+    exclude_wildcards: bool | None = None,
 ) -> dict[str, int]:
+    active_tlds = tlds if tlds is not None else settings.tlds
+    wildcard_filter = (
+        exclude_wildcards
+        if exclude_wildcards is not None
+        else settings.filters.exclude_wildcards
+    )
     pg = CrtShPgClient(settings.crtsh.postgresql)
 
     if limit is not None:
-        for tld in settings.tlds:
+        for tld in active_tlds:
             try:
                 rows = pg.fetch_sample(tld=tld, limit=limit - totals["rows"])
             except RuntimeError as exc:
@@ -138,7 +190,15 @@ def _run_pg_backfill(
                 print("  python scripts/seed_sample.py")
                 totals["failed_chunks"] += 1
                 return totals
-            _process_rows(settings, store, totals, rows, parking_filter=parking_filter)
+            _process_rows(
+                settings,
+                store,
+                totals,
+                rows,
+                parking_filter=parking_filter,
+                tlds=active_tlds,
+                exclude_wildcards=wildcard_filter,
+            )
             if totals["rows"] >= limit:
                 break
         return totals
@@ -148,7 +208,7 @@ def _run_pg_backfill(
         chunk_days=settings.crtsh.postgresql.chunk_days,
     )
 
-    for tld in settings.tlds:
+    for tld in active_tlds:
         for chunk_start, chunk_end in chunks:
             start_iso = _chunk_iso(chunk_start)
             end_iso = _chunk_iso(chunk_end)
@@ -174,8 +234,8 @@ def _run_pg_backfill(
                     rows_processed += 1
                     parsed = parse_name_value(
                         row.name_value,
-                        tlds=settings.tlds,
-                        exclude_wildcards=settings.filters.exclude_wildcards,
+                        tlds=active_tlds,
+                        exclude_wildcards=wildcard_filter,
                         exclude_suffixes=settings.filters.exclude_suffixes,
                     )
                     for domain in parsed:
@@ -215,11 +275,19 @@ def _run_http_backfill(
     *,
     limit: int | None = None,
     parking_filter: ParkingFilter | None = None,
+    tlds: list[str] | None = None,
+    exclude_wildcards: bool | None = None,
 ) -> dict[str, int]:
+    active_tlds = tlds if tlds is not None else settings.tlds
+    wildcard_filter = (
+        exclude_wildcards
+        if exclude_wildcards is not None
+        else settings.filters.exclude_wildcards
+    )
     client = CrtShHttpClient(settings.crtsh.http)
     since = datetime.now(timezone.utc) - timedelta(days=settings.lookback_days)
 
-    for tld in settings.tlds:
+    for tld in active_tlds:
         rows, truncated = client.fetch_tld(tld, since=since, limit=limit)
         if truncated:
             print(f"WARNING: crt.sh HTTP results for .{tld} may be truncated.")
@@ -227,8 +295,8 @@ def _run_http_backfill(
             totals["rows"] += 1
             parsed = parse_name_value(
                 row.name_value,
-                tlds=settings.tlds,
-                exclude_wildcards=settings.filters.exclude_wildcards,
+                tlds=active_tlds,
+                exclude_wildcards=wildcard_filter,
                 exclude_suffixes=settings.filters.exclude_suffixes,
             )
             for domain in parsed:
